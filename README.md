@@ -25,7 +25,9 @@ Install the OpenCode SSH skill on this machine from the local checkout by runnin
 Then run ~/.local/bin/opencode-ssh --help to verify it. If OpenSSH, Python 3.9+, or curl is missing, report the missing dependency and ask before installing it. Do not modify my SSH config or known_hosts.
 ```
 
-Requirements: macOS or Linux, OpenSSH client, Python 3.9+, curl, tar, and `sha256sum` or `shasum`. Ubuntu/Debian dependencies can be installed with `sudo apt-get install -y openssh-client python3 curl`; RHEL/Fedora with `sudo dnf install -y openssh-clients python3 curl`.
+Requirements: macOS or Linux, a POSIX `sh`, OpenSSH client, Python 3.9+, and the `false` command from coreutils (present by default on both platforms). Ubuntu/Debian dependencies can be installed with `sudo apt-get install -y openssh-client python3`; RHEL/Fedora with `sudo dnf install -y openssh-clients python3`.
+
+The installer runs under `/bin/sh` on Debian and Ubuntu, where that shell is `dash`. It locates `ssh` and `false` as external executables on `PATH` instead of relying on `command -v`, which reports shell builtins such as `false` by name and is not a usable file path.
 
 The installer writes two locations and nothing else:
 
