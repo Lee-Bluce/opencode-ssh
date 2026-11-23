@@ -59,6 +59,35 @@ Constraints:
 - Do not authenticate to any remote host and do not store credentials.
 ```
 
+## Make It The Default SSH Path
+
+Skill auto-loading is best-effort, so pair it with a persistent rule. Add this to `~/.config/opencode/AGENTS.md` for every project, or to a project `AGENTS.md`:
+
+```text
+## SSH access policy
+`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
+Before any ssh, sshpass, scp, or sftp command, load the opencode-ssh skill.
+If no connection is open, ask the user to run
+`~/.local/bin/opencode-ssh open HOST USER [PORT]` in their own terminal.
+Fall back to plain ssh only when the CLI is unavailable, and use sshpass only
+with explicit approval for that specific command.
+```
+
+Optionally gate the direct tools in `~/.config/opencode/opencode.jsonc`, so bypassing the skill always needs confirmation:
+
+```jsonc
+"permissions": [
+  { "action": "shell", "resource": "sshpass *", "effect": "ask" },
+  { "action": "shell", "resource": "ssh *", "effect": "ask" },
+  { "action": "shell", "resource": "scp *", "effect": "ask" },
+  { "action": "shell", "resource": "sftp *", "effect": "ask" },
+  { "action": "shell", "resource": "opencode-ssh *", "effect": "allow" },
+  { "action": "shell", "resource": "~/.local/bin/opencode-ssh *", "effect": "allow" }
+]
+```
+
+Preference order: `opencode-ssh`, then plain `ssh` with a stated reason, then `sshpass` only after explicit approval.
+
 ## Files
 
 | Path | Purpose |

@@ -59,6 +59,35 @@ Constraints:
 - Do not authenticate to any remote host and do not store credentials.
 ```
 
+## 设为默认 SSH 通道
+
+skill 的自动加载是概率性的，建议再配一条常驻规则。把下面内容加入 `~/.config/opencode/AGENTS.md`（对所有项目生效），或加入某个项目的 `AGENTS.md`：
+
+```text
+## SSH access policy
+`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
+Before any ssh, sshpass, scp, or sftp command, load the opencode-ssh skill.
+If no connection is open, ask the user to run
+`~/.local/bin/opencode-ssh open HOST USER [PORT]` in their own terminal.
+Fall back to plain ssh only when the CLI is unavailable, and use sshpass only
+with explicit approval for that specific command.
+```
+
+可选：在 `~/.config/opencode/opencode.jsonc` 中给直连命令加闸，绕过 skill 前必须确认：
+
+```jsonc
+"permissions": [
+  { "action": "shell", "resource": "sshpass *", "effect": "ask" },
+  { "action": "shell", "resource": "ssh *", "effect": "ask" },
+  { "action": "shell", "resource": "scp *", "effect": "ask" },
+  { "action": "shell", "resource": "sftp *", "effect": "ask" },
+  { "action": "shell", "resource": "opencode-ssh *", "effect": "allow" },
+  { "action": "shell", "resource": "~/.local/bin/opencode-ssh *", "effect": "allow" }
+]
+```
+
+优先级顺序：`opencode-ssh` → 普通 `ssh`（需说明原因）→ `sshpass`（需逐条明确批准）。
+
 ## 文件说明
 
 | 路径 | 用途 |
