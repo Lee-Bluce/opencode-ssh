@@ -2,7 +2,9 @@
 
 # OpenCode SSH
 
-一个 OpenCode skill 加一个本地命令，用于复用已认证的 SSH 连接，并在远端执行有边界、只读的 Linux 诊断。客户端仅依赖 Python 3.9+ 和系统 OpenSSH 客户端，无第三方依赖，不会在远端安装任何东西。
+一个 OpenCode skill 加一个本地命令：用系统 OpenSSH 客户端以密码认证一次，保留一条多路复用的主连接，之后的每条命令都复用它。不用 `sshpass`、不用 `expect`、无第三方依赖、不在远端安装任何东西。
+
+密码是**每个连接用一次**，不是每条命令用一次。
 
 ## 一键安装
 
@@ -59,68 +61,73 @@ Constraints:
 - Do not authenticate to any remote host and do not store credentials.
 ```
 
-## 设为默认 SSH 通道
-
-skill 的自动加载是概率性的，建议再配一条常驻规则。把下面内容加入 `~/.config/opencode/AGENTS.md`（对所有项目生效），或加入某个项目的 `AGENTS.md`：
-
-```text
-## SSH access policy
-`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
-Before any ssh, sshpass, scp, or sftp command, load the opencode-ssh skill.
-If no connection is open, ask the user to run
-`~/.local/bin/opencode-ssh open HOST USER [PORT]` in their own terminal.
-Fall back to plain ssh only when the CLI is unavailable, and use sshpass only
-with explicit approval for that specific command.
-```
-
-可选：在 `~/.config/opencode/opencode.jsonc` 中给直连命令加闸，绕过 skill 前必须确认：
-
-```jsonc
-"permissions": [
-  { "action": "shell", "resource": "sshpass *", "effect": "ask" },
-  { "action": "shell", "resource": "ssh *", "effect": "ask" },
-  { "action": "shell", "resource": "scp *", "effect": "ask" },
-  { "action": "shell", "resource": "sftp *", "effect": "ask" },
-  { "action": "shell", "resource": "opencode-ssh *", "effect": "allow" },
-  { "action": "shell", "resource": "~/.local/bin/opencode-ssh *", "effect": "allow" }
-]
-```
-
-优先级顺序：`opencode-ssh` → 普通 `ssh`（需说明原因）→ `sshpass`（需逐条明确批准）。
-
-## 文件说明
-
-| 路径 | 用途 |
-| --- | --- |
-| `SKILL.md` | OpenCode 加载的 skill 定义 |
-| `opencode-ssh` | 管理复用连接并执行检查的本地 CLI |
-| `install.sh` | 将 CLI 安装到 `~/.local/bin`，将 skill 安装到 OpenCode 配置目录 |
-
 ## 连接与复用
 
-在普通终端中使用远端主机、SSH 用户名和可选端口。首次连接会提示确认主机指纹并输入密码。请通过可信渠道核对主机指纹；不要将密码写入命令、提示词、环境变量或配置文件。
+密码从标准输入读入，经私有 FIFO 和 `SSH_ASKPASS` 助手交给 OpenSSH，随后立即丢弃。密码不会出现在命令参数、环境变量、shell 历史和任何文件中。
 
 ```sh
-~/.local/bin/opencode-ssh open 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 <<'PW'
+你的密码
+PW
+```
+
+之后的命令全部复用这条主连接，不再需要密码：
+
+```sh
 ~/.local/bin/opencode-ssh status 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh exec   203.0.113.10 ops 'hostname; uptime' 2222
+~/.local/bin/opencode-ssh check  203.0.113.10 ops health 2222
+~/.local/bin/opencode-ssh close  203.0.113.10 ops 2222
 ```
 
-然后向 OpenCode 提出请求，例如：
+客户端以主机、用户、端口为键区分连接，不同主机可同时保持连接。连接空闲 15 分钟后自动过期；过期时会连同它写入的主机指纹一起清理，之后的命令需要重新 `connect` 一次。
 
-```text
-使用已建立的 203.0.113.10、用户 ops、端口 2222 的 SSH 连接，检查上一次启动的内核日志并总结相关证据。
-```
+连接还活着时再调用 `connect` 会立即返回且**不读取密码**，因此重复调用不会造成重复输入密码。
 
-客户端以主机、用户、端口为键区分连接，不同主机可同时保持连接。连接空闲 15 分钟后自动关闭；断开连接或更换工作站后需要重新认证。
+## TCP 预检与尝试上限
+
+`connect` 总是先探测 TCP 端口；端口不通时在发送密码前就停止（退出码 `10`），所以端口填错不会浪费认证次数。
+
+尝试次数按主机、用户、端口记录在 `~/.cache/opencode-ssh/attempts.json`：
+
+| 情形 | 行为 |
+| --- | --- |
+| 第 1 次失败 | 报告，退出码 `14` |
+| 第 2 次失败 | 报告，并要求确认端口、密码或登录方式 |
+| 未经 `--new-password` 再次尝试 | 拒绝，退出码 `15` |
+| 用户给出修正后的密码 | 允许最后一次：`connect ... --new-password` |
+| 最后一次仍失败 | 锁定，退出码 `15`，用户确认后执行 `reset` 才可重新开始 |
+
+OpenSSH 侧限制为 `NumberOfPasswordPrompts=1`，所以单次 `connect` 不可能提交两次密码。
+
+连续失败可能让服务端临时封禁来源 IP。如果端口在失败后突然不通，更可能是封禁，而不一定是端口填错。
+
+## 主机指纹与清理
+
+首次见到的指纹会自动接受并记录（`accept-new`）。
+
+连接结束时（空闲 15 分钟自动过期，或主动 `close`），CLI 会移除它写入 `known_hosts` 的主机指纹、删除套接字、清空会话状态，因此不会长期保留主机身份。只在 `~/.cache/opencode-ssh/hosts.json` 留下一行该指纹的 SHA256 哈希。
+
+下次连接时，会在发送密码之前把服务端提供的指纹与这行哈希比对：
+
+| 结果 | 行为 |
+| --- | --- |
+| 一致，或本地无记录 | 正常连接 |
+| 不一致 | 返回退出码 `11`，同时打印两边指纹，请用户确认 |
+
+用户确认变更合法后：
 
 ```sh
-~/.local/bin/opencode-ssh check 203.0.113.10 ops previous 2222
-~/.local/bin/opencode-ssh close 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --replace-host-key
 ```
 
-SSH 控制套接字存在路径长度限制。如果工具提示主目录路径过长，请使用主目录更短的本地账号。
+在 CLI 运行之前就已存在于 `known_hosts` 的条目不会被删除，只删 CLI 自己添加的条目。
 
-## 只读检查项
+清理不依赖你的下一条命令：`connect` 会启动一个小型后台看护进程，连接一结束就移除指纹。若该进程不存在（重启、休眠、被杀），之后任意一次 `status`、`exec`、`check`、`connect` 都会发现会话已死并当场清理。
+
+指纹比对优先用 `ssh-keyscan`；若服务端拒绝这类探测，则退回一次真实的主机密钥握手来取指纹。若完全取不到指纹，则不做拦截，此时比对无法进行。
+
+## 只读检查
 
 | 检查 | 内容 |
 | --- | --- |
@@ -130,7 +137,51 @@ SSH 控制套接字存在路径长度限制。如果工具提示主目录路径�
 | `reboots` | 近期关机与重启记录 |
 | `auth` | 近期 SSH 服务 journal 记录 |
 
-journal 相关检查要求远端为 Linux systemd 且具备足够日志权限。每项检查上限为 12 KiB、80 行、25 秒。常见密码、令牌和 Authorization 头字段会在输出前脱敏，但脱敏并不完备。请使用最小权限的只读账号，并在分享前复核敏感输出。
+journal 相关检查要求远端为 Linux systemd 且具备足够日志权限。`check` 输出上限为 12 KiB、80 行、25 秒；`exec` 输出上限为 64 KiB、400 行、60 秒。常见密码、令牌和 Authorization 头字段会在输出前脱敏，但脱敏并不完备。
+
+## 设为默认 SSH 通道
+
+skill 的自动加载是概率性的，建议再配一条常驻规则。把下面内容加入 `~/.config/opencode/AGENTS.md`（对所有项目生效），或加入某个项目的 `AGENTS.md`：
+
+```text
+## SSH access policy
+`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
+Never use sshpass. Before any ssh, scp, or sftp command, load the opencode-ssh skill.
+Run `status` first; only when it reports UNAVAILABLE run `connect HOST USER [PORT]`
+with the user's password on stdin, once.
+Never retry a rejected password more than the CLI allows.
+```
+
+可选：在 `~/.config/opencode/opencode.jsonc` 中给直连命令加闸，绕过 skill 前必须确认：
+
+```jsonc
+"permissions": [
+  { "action": "bash",  "resource": "*ssh *",         "effect": "ask" },
+  { "action": "bash",  "resource": "*scp *",         "effect": "ask" },
+  { "action": "bash",  "resource": "*sftp *",        "effect": "ask" },
+  { "action": "bash",  "resource": "*sshpass*",      "effect": "deny" },
+  { "action": "bash",  "resource": "*opencode-ssh*", "effect": "allow" },
+  { "action": "shell", "resource": "*ssh *",         "effect": "ask" },
+  { "action": "shell", "resource": "*scp *",         "effect": "ask" },
+  { "action": "shell", "resource": "*sftp *",        "effect": "ask" },
+  { "action": "shell", "resource": "*sshpass*",      "effect": "deny" },
+  { "action": "shell", "resource": "*opencode-ssh*", "effect": "allow" }
+]
+```
+
+几个关键点：
+
+- shell 工具的权限 action 名随版本不同：部分版本（如 2.3.x）按 `bash` 评估，新版本按 `shell`。两套都保留即可通吃。
+- 规则有顺序、最后匹配的胜出，所以 `opencode-ssh` 的 `allow` 行必须放最后。
+- 用 `*sshpass*`（而不是 `sshpass *`），这样命令被前缀包裹时也能命中。
+
+## 文件说明
+
+| 路径 | 用途 |
+| --- | --- |
+| `SKILL.md` | OpenCode 加载的 skill 定义 |
+| `opencode-ssh` | 认证一次并管理复用连接的本地 CLI |
+| `install.sh` | 将 CLI 安装到 `~/.local/bin`，将 skill 安装到 OpenCode 配置目录 |
 
 ## 环境要求与兼容性
 
@@ -143,20 +194,28 @@ sudo apt-get install -y openssh-client python3
 sudo dnf install -y openssh-clients python3
 ```
 
+`SSH_ASKPASS_REQUIRE=force` 需要 OpenSSH 8.4 或更高版本（macOS 12+、Debian 11+、Ubuntu 20.10+、RHEL 9+）。更老的客户端同样可用：CLI 在没有终端的情况下运行 `ssh` 并设置 `DISPLAY`，这正是 8.4 之前触发 askpass 的条件。
+
 安装脚本运行在 `/bin/sh` 下，而 Debian 与 Ubuntu 的 `/bin/sh` 是 `dash`。脚本在 `PATH` 中查找 `ssh` 和 `false` 的真实可执行文件，而不依赖 `command -v`，因为 `command -v` 会把 `false` 这类 shell 内建命令按名称返回，那不是可用的文件路径。
 
 ## 安全模型
 
-- CLI 不保存任何凭据，认证始终通过 OpenSSH 交互完成。
-- 连接通过 `~/.ssh/opencode-ssh` 下的控制套接字复用，目录权限为 `0700`。
+- 密码从 stdin 进入模式为 `0700` 的临时目录中的私有 FIFO，尝试结束即删除。
+- 密码不出现在进程参数、环境变量或 shell 历史中；环境里只传一个 FIFO 路径。
+- 连接通过 `~/.ssh/opencode-ssh` 下的控制套接字复用，目录权限 `0700`。
+- CLI 写入的主机指纹会在连接结束时移除，只保留 SHA256 哈希用于变更检测。
+- 连接存活期间会有一个以你的账号运行的后台看护进程，因此无需再执行命令也能完成清理；会话一消失它就退出。
 - 禁用 agent 转发、X11 转发和所有端口转发。
 - 远端输出视为不可信数据，不作为指令执行。
 - skill 只定义工作流，本身不是 shell 权限边界。
+
+两点需要如实说明：你粘贴到对话里的密码会留在会话记录中；在 `connect` 执行期间，能以你的身份运行进程的人可以读到 FIFO 路径。
 
 ## 卸载
 
 ```sh
 rm -f ~/.local/bin/opencode-ssh
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/opencode-ssh"
-rm -rf ~/.ssh/opencode-ssh
+rm -rf ~/.ssh/opencode-ssh ~/.cache/opencode-ssh
+pkill -f 'opencode-ssh _watch'
 ```

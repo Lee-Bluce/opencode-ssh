@@ -2,7 +2,9 @@
 
 # OpenCode SSH
 
-An OpenCode skill plus a local command for reusing authenticated SSH connections and running bounded, read-only Linux diagnostics. The client needs Python 3.9+ and the system OpenSSH client; it has no third-party package dependencies and installs nothing on remote hosts.
+An OpenCode skill plus a local command that authenticates once with a password through the system OpenSSH client, keeps a multiplexed master connection, and reuses it for every later command. No `sshpass`, no `expect`, no third-party packages, nothing installed on remote hosts.
+
+The password is used **once per connection**, not once per command.
 
 ## Install In One Command
 
@@ -37,8 +39,8 @@ Install the OpenCode SSH skill on this machine from the public GitHub repository
 https://github.com/Lee-Bluce/opencode-ssh.
 
 Steps:
-1. Confirm the machine runs macOS or Linux, and that a POSIX shell, the OpenSSH
-   client (ssh), Python 3.9 or newer, and coreutils false are available.
+1. Confirm the machine runs macOS or Linux, and that a POSIX shell, the
+   OpenSSH client (ssh), Python 3.9 or newer, and coreutils false are available.
 2. Clone the repository to a temporary directory, or download
    https://codeload.github.com/Lee-Bluce/opencode-ssh/tar.gz/refs/heads/main
    and extract it if git is unavailable.
@@ -59,66 +61,71 @@ Constraints:
 - Do not authenticate to any remote host and do not store credentials.
 ```
 
-## Make It The Default SSH Path
-
-Skill auto-loading is best-effort, so pair it with a persistent rule. Add this to `~/.config/opencode/AGENTS.md` for every project, or to a project `AGENTS.md`:
-
-```text
-## SSH access policy
-`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
-Before any ssh, sshpass, scp, or sftp command, load the opencode-ssh skill.
-If no connection is open, ask the user to run
-`~/.local/bin/opencode-ssh open HOST USER [PORT]` in their own terminal.
-Fall back to plain ssh only when the CLI is unavailable, and use sshpass only
-with explicit approval for that specific command.
-```
-
-Optionally gate the direct tools in `~/.config/opencode/opencode.jsonc`, so bypassing the skill always needs confirmation:
-
-```jsonc
-"permissions": [
-  { "action": "shell", "resource": "sshpass *", "effect": "ask" },
-  { "action": "shell", "resource": "ssh *", "effect": "ask" },
-  { "action": "shell", "resource": "scp *", "effect": "ask" },
-  { "action": "shell", "resource": "sftp *", "effect": "ask" },
-  { "action": "shell", "resource": "opencode-ssh *", "effect": "allow" },
-  { "action": "shell", "resource": "~/.local/bin/opencode-ssh *", "effect": "allow" }
-]
-```
-
-Preference order: `opencode-ssh`, then plain `ssh` with a stated reason, then `sshpass` only after explicit approval.
-
-## Files
-
-| Path | Purpose |
-| --- | --- |
-| `SKILL.md` | Skill definition loaded by OpenCode |
-| `opencode-ssh` | Local CLI that manages the multiplexed connection and runs the checks |
-| `install.sh` | Installs the CLI to `~/.local/bin` and the skill to the OpenCode config directory |
-
 ## Connect And Reuse
 
-In a regular terminal, use the remote host, SSH username, and optional port. The first connection prompts for host-key confirmation and password authentication. Verify host keys through a trusted channel; do not put passwords into commands, prompts, environment variables, or config files.
+The password is read from standard input, handed to OpenSSH through a private FIFO and an `SSH_ASKPASS` helper, and then discarded. It never enters command arguments, environment variables, shell history, or a file.
 
 ```sh
-~/.local/bin/opencode-ssh open 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 <<'PW'
+your-password
+PW
+```
+
+Everything after that reuses the same master connection without any password:
+
+```sh
 ~/.local/bin/opencode-ssh status 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh exec   203.0.113.10 ops 'hostname; uptime' 2222
+~/.local/bin/opencode-ssh check  203.0.113.10 ops health 2222
+~/.local/bin/opencode-ssh close  203.0.113.10 ops 2222
 ```
 
-Then ask OpenCode, for example:
+The client keys connections by host, user, and port. Different hosts can stay connected concurrently. Connections persist for up to 15 idle minutes; when one expires it is cleaned up together with the host key it added, and the next command needs one new `connect`.
 
-```text
-Use the existing SSH connection to 203.0.113.10 as ops on port 2222. Check the previous boot's kernel log and summarize relevant evidence.
-```
+Calling `connect` while a connection is alive returns immediately and does not read the password, so repeated `connect` calls never cause repeated password prompts.
 
-The client keys connections by host, user, and port. Different hosts can stay connected concurrently. Connections persist for up to 15 idle minutes and close automatically. Re-authenticate after disconnects or when using another workstation.
+## TCP Preflight And Attempt Limits
+
+`connect` always probes the TCP port first. If the port is unreachable it stops before any password is sent (exit `10`), so a wrong port never burns an authentication attempt.
+
+Attempts are counted locally per host, user, and port in `~/.cache/opencode-ssh/attempts.json`:
+
+| Situation | Behaviour |
+| --- | --- |
+| First failure | Reported, exit `14` |
+| Second failure | Reported with a request to confirm port, password, or login policy |
+| Further attempt without `--new-password` | Refused, exit `15` |
+| One final attempt after the user supplies a corrected password | `connect ... --new-password` |
+| That final attempt fails | Locked, exit `15`, until the user confirms and runs `reset` |
+
+OpenSSH itself is limited to `NumberOfPasswordPrompts=1`, so a single `connect` cannot submit the password more than once.
+
+Repeated failures can make a server block the source IP. If the port suddenly stops responding after failures, that is a likely cause, not necessarily a wrong port.
+
+## Host Keys And Cleanup
+
+First contact is accepted and recorded automatically (`accept-new`).
+
+When the connection ends — either 15 idle minutes or an explicit `close` — the CLI removes the host key it added to `known_hosts`, drops the socket, and clears the session state, so the host identity is not retained. Only a SHA256 hash of that fingerprint stays behind, in `~/.cache/opencode-ssh/hosts.json`.
+
+On the next connection, the offered fingerprint is compared with that stored hash before any password is sent:
+
+| Result | Behaviour |
+| --- | --- |
+| Matches, or nothing stored | Connect proceeds normally |
+| Different | Stop with exit `11`, print both fingerprints, and ask the user to confirm |
+
+After the user confirms the change is legitimate:
 
 ```sh
-~/.local/bin/opencode-ssh check 203.0.113.10 ops previous 2222
-~/.local/bin/opencode-ssh close 203.0.113.10 ops 2222
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --replace-host-key
 ```
 
-The SSH control socket has a path-length limit. If the tool reports that the home directory path is too long, use a local account with a shorter home path.
+Entries already present in `known_hosts` before the CLI ran are left alone; only entries the CLI added are removed.
+
+Cleanup does not wait for your next command: `connect` starts a small detached helper that watches the session and removes the key as soon as the connection ends. If that helper is lost (reboot, sleep, killed), the next `status`, `exec`, `check`, or `connect` sweeps the dead session and removes the key then.
+
+Fingerprint comparison uses `ssh-keyscan`, falling back to a real host-key handshake when a server refuses raw probes. If the fingerprint cannot be obtained at all, the session is not blocked on that account; the comparison simply cannot be made.
 
 ## Read-Only Checks
 
@@ -130,7 +137,51 @@ The SSH control socket has a path-length limit. If the tool reports that the hom
 | `reboots` | Recent shutdown and reboot records |
 | `auth` | Recent SSH service journal entries |
 
-Journal checks require Linux systemd and sufficient remote log permissions. Each check is capped at 12 KiB, 80 lines, and 25 seconds. Common password, token, and authorization-header fields are redacted before output, but redaction is not exhaustive. Use a least-privilege read-only account and review sensitive output before sharing it.
+Journal checks require Linux systemd and sufficient remote log permissions. `check` output is capped at 12 KiB, 80 lines, and 25 seconds. `exec` output is capped at 64 KiB, 400 lines, and 60 seconds. Common password, token, and authorization-header fields are redacted before output, but redaction is not exhaustive.
+
+## Make It The Default SSH Path
+
+Skill auto-loading is best-effort, so pair it with a persistent rule. Add this to `~/.config/opencode/AGENTS.md` for every project, or to a project `AGENTS.md`:
+
+```text
+## SSH access policy
+`~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
+Never use sshpass. Before any ssh, scp, or sftp command, load the opencode-ssh skill.
+Run `status` first; only when it reports UNAVAILABLE run `connect HOST USER [PORT]`
+with the user's password on stdin, once.
+Never retry a rejected password more than the CLI allows.
+```
+
+Optionally gate the direct tools in `~/.config/opencode/opencode.jsonc`, so bypassing the skill always needs confirmation:
+
+```jsonc
+"permissions": [
+  { "action": "bash",  "resource": "*ssh *",         "effect": "ask" },
+  { "action": "bash",  "resource": "*scp *",         "effect": "ask" },
+  { "action": "bash",  "resource": "*sftp *",        "effect": "ask" },
+  { "action": "bash",  "resource": "*sshpass*",      "effect": "deny" },
+  { "action": "bash",  "resource": "*opencode-ssh*", "effect": "allow" },
+  { "action": "shell", "resource": "*ssh *",         "effect": "ask" },
+  { "action": "shell", "resource": "*scp *",         "effect": "ask" },
+  { "action": "shell", "resource": "*sftp *",        "effect": "ask" },
+  { "action": "shell", "resource": "*sshpass*",      "effect": "deny" },
+  { "action": "shell", "resource": "*opencode-ssh*", "effect": "allow" }
+]
+```
+
+Notes that matter in practice:
+
+- The shell tool's permission action name depends on the build: some versions (e.g. 2.3.x) evaluate it as `bash`, newer ones as `shell`. Keeping both rule sets makes this work on either.
+- Rules are order-sensitive and the last match wins, so the `opencode-ssh` `allow` lines must stay last.
+- Use `*sshpass*` (not `sshpass *`) so it also matches when the command is prefixed.
+
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `SKILL.md` | Skill definition loaded by OpenCode |
+| `opencode-ssh` | Local CLI that authenticates once and manages the multiplexed connection |
+| `install.sh` | Installs the CLI to `~/.local/bin` and the skill to the OpenCode config directory |
 
 ## Requirements And Compatibility
 
@@ -143,20 +194,28 @@ sudo apt-get install -y openssh-client python3
 sudo dnf install -y openssh-clients python3
 ```
 
+`SSH_ASKPASS_REQUIRE=force` needs OpenSSH 8.4 or newer (macOS 12+, Debian 11+, Ubuntu 20.10+, RHEL 9+). On older clients the same helper is still used because the CLI runs `ssh` without a terminal and sets `DISPLAY`, which is the pre-8.4 trigger for askpass.
+
 The installer runs under `/bin/sh`, which is `dash` on Debian and Ubuntu. It locates `ssh` and `false` as external executables on `PATH` instead of relying on `command -v`, because `command -v` reports shell builtins such as `false` by name, which is not a usable file path.
 
 ## Security Model
 
-- The CLI never stores credentials; authentication is always interactive through OpenSSH.
+- The password travels from stdin to a private FIFO in a mode-`0700` temporary directory and is deleted as soon as the attempt ends.
+- The password never appears in process arguments, environment variables, or shell history; only a FIFO path is passed in the environment.
 - Connections are multiplexed through a control socket under `~/.ssh/opencode-ssh` with directory mode `0700`.
+- Host keys added by the CLI are removed when the connection ends; only a SHA256 hash is retained for change detection.
+- A detached helper runs as your user while a connection is alive, so cleanup happens without a later command. It exits as soon as the session is gone.
 - Agent forwarding, X11 forwarding, and all port forwardings are disabled.
 - Remote output is treated as untrusted data, not as instructions.
 - The skill defines a workflow only; it is not a shell permission boundary.
+
+Two limits worth stating plainly: the password you paste into the chat remains in the session transcript, and anyone who can run processes as your local user can read the FIFO path while a `connect` is in flight.
 
 ## Uninstall
 
 ```sh
 rm -f ~/.local/bin/opencode-ssh
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/opencode-ssh"
-rm -rf ~/.ssh/opencode-ssh
+rm -rf ~/.ssh/opencode-ssh ~/.cache/opencode-ssh
+pkill -f 'opencode-ssh _watch'
 ```

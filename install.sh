@@ -51,6 +51,9 @@ esac
 
 ssh_bin=$(find_executable ssh || true)
 false_bin=$(find_executable false || true)
+keygen_bin=$(find_executable ssh-keygen || true)
+keyscan_bin=$(find_executable ssh-keyscan || true)
+ps_bin=$(find_executable ps || true)
 
 if [ -z "$ssh_bin" ]; then
     echo '未找到可执行的 OpenSSH 客户端 ssh。请安装 OpenSSH 客户端（Debian/Ubuntu：apt-get install -y openssh-client），并确认 ssh 位于 PATH 中。' >&2
@@ -58,6 +61,14 @@ if [ -z "$ssh_bin" ]; then
 fi
 if [ -z "$false_bin" ]; then
     echo '未找到可执行的 false 命令。请检查 PATH，或安装 coreutils（提供 /usr/bin/false）。' >&2
+    exit 1
+fi
+if [ -z "$keygen_bin" ] || [ -z "$keyscan_bin" ]; then
+    echo '未找到 ssh-keygen 或 ssh-keyscan。它们随 OpenSSH 客户端一起安装，请检查 PATH。' >&2
+    exit 1
+fi
+if [ -z "$ps_bin" ]; then
+    echo '未找到 ps 命令。它是 POSIX 基础工具，请检查 PATH。' >&2
     exit 1
 fi
 
@@ -78,17 +89,23 @@ fi
 mkdir -p "$skill_dir" "$bin_dir"
 install -m 0755 "$source_dir/opencode-ssh" "$bin_dir/opencode-ssh"
 install -m 0644 "$source_dir/SKILL.md" "$skill_dir/SKILL.md"
-"$python_bin" - "$bin_dir/opencode-ssh" "$ssh_bin" "$false_bin" <<'PY'
+"$python_bin" - "$bin_dir/opencode-ssh" "$ssh_bin" "$false_bin" "$keygen_bin" "$keyscan_bin" "$ps_bin" <<'PY'
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
 text = path.read_text()
-for constant, value in (("SSH", sys.argv[2]), ("FALSE", sys.argv[3])):
-    current = f'{constant} = "/usr/bin/{constant.lower()}"'
+pairs = (
+    ('SSH = "/usr/bin/ssh"', f"SSH = {sys.argv[2]!r}"),
+    ('FALSE = "/usr/bin/false"', f"FALSE = {sys.argv[3]!r}"),
+    ('SSH_KEYGEN = "/usr/bin/ssh-keygen"', f"SSH_KEYGEN = {sys.argv[4]!r}"),
+    ('SSH_KEYSCAN = "/usr/bin/ssh-keyscan"', f"SSH_KEYSCAN = {sys.argv[5]!r}"),
+    ('PS = "/bin/ps"', f"PS = {sys.argv[6]!r}"),
+)
+for current, replacement in pairs:
     if current not in text:
-        raise SystemExit(f"无法在 {path} 中定位 {constant} 常量")
-    text = text.replace(current, f"{constant} = {value!r}")
+        raise SystemExit(f"无法在 {path} 中定位 {current}")
+    text = text.replace(current, replacement)
 path.write_text(text)
 PY
 printf 'CLI  %s\nSkill %s\n' "$bin_dir/opencode-ssh" "$skill_dir/SKILL.md"

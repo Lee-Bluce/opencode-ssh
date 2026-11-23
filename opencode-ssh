@@ -1,33 +1,65 @@
 #!/usr/bin/env python3
-"""Reuse manually authenticated OpenSSH connections for read-only diagnostics."""
+"""Reuse a password-authenticated OpenSSH connection without sshpass.
+
+One `connect` call uses the password exactly once and leaves a multiplexed
+master connection behind. Every later command reuses that connection and
+never asks for the password again.
+"""
 
 import argparse
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unicodedata
 
 
 SSH = "/usr/bin/ssh"
+SSH_KEYGEN = "/usr/bin/ssh-keygen"
+SSH_KEYSCAN = "/usr/bin/ssh-keyscan"
+PS = "/bin/ps"
 FALSE = "/usr/bin/false"
-MUX_TARGET = "idc-mux.invalid"
 MAX_BYTES = 12288
 MAX_LINES = 80
 TIMEOUT = 25
+EXEC_BYTES = 65536
+EXEC_LINES = 400
+EXEC_TIMEOUT = 60
 CHECKS = ("health", "boot", "previous", "reboots", "auth")
+MAX_ATTEMPTS = 2
+
+EXIT_TCP = 10
+EXIT_HOST_KEY = 11
+EXIT_TIMEOUT = 12
+EXIT_UNSUPPORTED = 13
+EXIT_AUTH = 14
+EXIT_LOCKED = 15
+EXIT_UNAVAILABLE = 20
 
 SENSITIVE_HEADERS = re.compile(r"(?im)\b(authorization|cookie|set-cookie)\s*[:=][^\n]*")
 SENSITIVE_FIELDS = re.compile(
     r"(?i)\b(password|passwd|secret|token|api[_-]?key)[\"']?\s*[:=]\s*"
     r"(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s,;}]+)"
 )
+
+# Reads the password from a private FIFO. Only a path travels in the
+# environment; the secret itself never appears in argv, env, or on disk.
+ASKPASS_SCRIPT = """#!/bin/sh
+printf x >> "$OPENCODE_SSH_FIFO.count"
+IFS= read -r reply < "$OPENCODE_SSH_FIFO"
+printf '%s\\n' "$reply"
+"""
 
 
 def host_arg(value):
@@ -57,53 +89,449 @@ def port_arg(value):
     return int(value)
 
 
+def target_key(host, user, port):
+    return hashlib.sha256(f"{user}@{host}:{port}".encode("utf-8")).hexdigest()[:24]
+
+
 def socket_path(host, user, port):
     directory = Path.home() / ".ssh" / "opencode-ssh"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError(f"请检查 {directory}，需要当前账号所有、权限为 700 的实际目录")
-    key = f"{user}@{host}:{port}".encode("utf-8")
-    path = directory / hashlib.sha256(key).hexdigest()[:24]
+    path = directory / target_key(host, user, port)
     if len(os.fsencode(path)) > 85:
         raise ValueError("用户主目录路径过长，OpenSSH 控制套接字需要更短的路径")
     return path
 
 
+def state_file():
+    root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    directory = root / "opencode-ssh"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory / "attempts.json"
+
+
+def hosts_file():
+    root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    directory = root / "opencode-ssh"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory / "hosts.json"
+
+
+def load_hosts():
+    try:
+        return json.loads(hosts_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_hosts(hosts):
+    path = hosts_file()
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(hosts, indent=0, sort_keys=True))
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def load_state():
+    try:
+        return json.loads(state_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    path = state_file()
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, indent=0, sort_keys=True))
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def read_password():
+    line = sys.stdin.readline()
+    if not line:
+        raise ValueError("未从标准输入收到密码；请用 heredoc 或管道把密码送入 stdin")
+    value = line.rstrip("\r\n")
+    if not value:
+        raise ValueError("密码为空")
+    return value
+
+
 def ssh_base(path):
     return [SSH, "-F", "/dev/null", "-S", str(path).replace("%", "%%"),
             "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
-            "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=ask"]
-
-
-def mux_args(path):
-    return ssh_base(path) + ["-o", "BatchMode=yes", "-o", "ControlMaster=no",
-                             "-o", f"ProxyCommand={FALSE}", "-nT"]
+            "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=accept-new"]
 
 
 def control(path, operation):
     return subprocess.run(
-        mux_args(path) + ["-O", operation, "idc-mux.invalid"],
+        ssh_base(path) + ["-o", "BatchMode=yes", "-o", "ControlMaster=no",
+                          "-o", f"ProxyCommand={FALSE}", "-nT",
+                          "-O", operation, "opencode-ssh-mux.invalid"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
     ).returncode == 0
 
 
-def open_connection(path, args):
-    if not (sys.stdin.isatty() and sys.stderr.isatty()):
-        raise ValueError("请在普通终端执行 open，并在 OpenSSH 提示时输入密码")
-    if control(path, "check"):
-        print(f"连接已存在：{args.user}@{args.host}:{args.port}")
+def run_args(path, host, user, port):
+    return ssh_base(path) + [
+        "-o", "BatchMode=yes", "-o", "ControlMaster=no",
+        "-o", f"ProxyCommand={FALSE}", "-nT",
+        "-p", str(port), "-l", user, "--", host,
+    ]
+
+
+def master_process_alive(path):
+    """True when the multiplexing master process is still running.
+
+    This must not touch the control socket: a control connection resets the
+    ControlPersist idle timer, which would keep an idle session alive forever.
+    """
+    needle = f"-S {path}"
+    try:
+        listing = subprocess.run(
+            [PS, "-Ao", "command="], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=10,
+        ).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    for line in listing.splitlines():
+        if needle in line and "-M" in line:
+            return True
+    return False
+
+
+def session_alive(path):
+    """Socket present and master process running, without waking the master."""
+    if not path.exists():
+        return False
+    return master_process_alive(path)
+
+
+def tcp_probe(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
+def feed_password(fifo, password, stop):
+    payload = ((password + "\n") * 4).encode()
+    try:
+        fd = os.open(fifo, os.O_WRONLY)
+    except OSError:
         return
-    print(f"正在连接 {args.user}@{args.host}:{args.port}", file=sys.stderr)
+    try:
+        os.write(fd, payload)
+        stop.wait(120)
+    finally:
+        os.close(fd)
+
+
+def attempt_master(path, args, password):
+    """Try one password authentication. Returns (exit code, reason)."""
+    work = Path(tempfile.mkdtemp(prefix="opencode-ssh-"))
+    work.chmod(0o700)
+    fifo = work / "password"
+    os.mkfifo(fifo, 0o600)
+    helper = work / "askpass"
+    helper.write_text(ASKPASS_SCRIPT)
+    helper.chmod(0o700)
+    counter = Path(str(fifo) + ".count")
+
+    env = dict(os.environ)
+    env["SSH_ASKPASS"] = str(helper)
+    env["SSH_ASKPASS_REQUIRE"] = "force"
+    env["OPENCODE_SSH_FIFO"] = str(fifo)
+    env["DISPLAY"] = env.get("DISPLAY") or ":0"
+
+    stop = threading.Event()
+    feeder = threading.Thread(target=feed_password, args=(fifo, password, stop), daemon=True)
+    feeder.start()
+
     command = ssh_base(path) + [
         "-MfN", "-o", "ControlPersist=15m", "-o", "ConnectTimeout=10",
         "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
-        "-o", "PreferredAuthentications=keyboard-interactive,password",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "NumberOfPasswordPrompts=1",
         "-p", str(args.port), "-l", args.user, "--", args.host,
     ]
-    if subprocess.run(command).returncode != 0 or not control(path, "check"):
-        raise ValueError("SSH 主连接未建立，请检查主机指纹及认证信息")
-    print(f"已连接：{args.user}@{args.host}:{args.port}")
+    try:
+        process = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, env=env, timeout=45,
+        )
+        output = process.stdout.decode("utf-8", errors="replace")
+        prompted = counter.exists()
+        if process.returncode == 0 and control(path, "check"):
+            return 0, ""
+        if "REMOTE HOST IDENTIFICATION HAS CHANGED" in output or "Host key verification failed" in output:
+            return EXIT_HOST_KEY, output
+        if not prompted:
+            return EXIT_UNSUPPORTED, output
+        return EXIT_AUTH, output
+    except subprocess.TimeoutExpired:
+        return EXIT_TIMEOUT, "认证超时"
+    finally:
+        stop.set()
+        feeder.join(timeout=1)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def host_key_target(host, port):
+    return f"[{host}]:{port}" if port != 22 else host
+
+
+def forget_host_key(host, port):
+    known_hosts = Path.home() / ".ssh" / "known_hosts"
+    result = subprocess.run(
+        [SSH_KEYGEN, "-R", host_key_target(host, port), "-f", str(known_hosts)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"无法更新 {known_hosts}，请检查文件权限")
+    print(f"已移除旧指纹：{host_key_target(host, port)}")
+
+
+def known_hosts_present(host, port):
+    result = subprocess.run(
+        [SSH_KEYGEN, "-F", host_key_target(host, port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def fingerprint_of(host_key_line):
+    result = subprocess.run(
+        [SSH_KEYGEN, "-lf", "-"], input=host_key_line.encode(),
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return None
+    parts = result.stdout.decode("utf-8", "replace").split()
+    return parts[1] if len(parts) >= 2 else None
+
+
+def recorded_fingerprint(host, port):
+    """Fingerprint currently stored in known_hosts for this target."""
+    result = subprocess.run(
+        [SSH_KEYGEN, "-F", host_key_target(host, port)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        if line and not line.startswith("#"):
+            return fingerprint_of(line)
+    return None
+
+
+def probe_fingerprints(host, user, port):
+    """Fingerprints the host offers, using ssh-keyscan first and a real
+    handshake as fallback for servers that refuse raw keyscan probes."""
+    found = offered_fingerprints(host, port)
+    if found:
+        return found
+    try:
+        subprocess.run(
+            [SSH, "-F", "/dev/null", "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
+             "-p", str(port), "-l", user, "--", host, "true"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    value = recorded_fingerprint(host, port)
+    return {value} if value else set()
+
+
+def offered_fingerprints(host, port):
+    """Fingerprints the host offers right now, for change detection only."""
+    try:
+        scan = subprocess.run(
+            [SSH_KEYSCAN, "-T", "5", "-p", str(port), host],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    found = set()
+    for line in scan.stdout.decode("utf-8", "replace").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        value = fingerprint_of(line)
+        if value:
+            found.add(value)
+    return found
+
+
+def cleanup_session(host, user, port, token=None):
+    """Drop the host key, socket and local session state; keep only the hash."""
+    key = target_key(host, user, port)
+    hosts = load_hosts()
+    entry = hosts.get(key)
+    if not entry:
+        return False
+    if token is not None and entry.get("token") != token:
+        return False
+    removed_key = False
+    if entry.get("added_by_us") and known_hosts_present(host, port):
+        forget_host_key(host, port)
+        removed_key = True
+    hosts[key] = {field: entry[field] for field in ("host", "user", "port", "fingerprint")
+                  if field in entry}
+    save_hosts(hosts)
+    attempts = load_state()
+    attempts.pop(key, None)
+    save_state(attempts)
+    directory = Path.home() / ".ssh" / "opencode-ssh"
+    socket = directory / key
+    if socket.exists():
+        socket.unlink()
+    try:
+        directory.rmdir()
+    except OSError:
+        pass
+    print(f"已清理会话{'、主机指纹' if removed_key else ''}：{user}@{host}:{port}", file=sys.stderr)
+    return True
+
+
+def watch_session(host, user, port, token):
+    """Detached: wait for the master to expire, then clean up."""
+    entry = load_hosts().get(target_key(host, user, port)) or {}
+    if entry.get("token") != token:
+        return 0
+    path = socket_path(host, user, port)
+    while True:
+        entry = load_hosts().get(target_key(host, user, port)) or {}
+        if entry.get("token") != token:
+            return 0
+        if not session_alive(path):
+            cleanup_session(host, user, port, token)
+            return 0
+        time.sleep(20)
+    return 0
+
+
+def remember_session(host, user, port, added_by_us):
+    key = target_key(host, user, port)
+    hosts = load_hosts()
+    previous = hosts.get(key, {})
+    token = os.urandom(8).hex()
+    hosts[key] = {
+        "host": host, "user": user, "port": port,
+        "fingerprint": recorded_fingerprint(host, port) or previous.get("fingerprint", ""),
+        "added_by_us": bool(added_by_us),
+        "token": token,
+    }
+    save_hosts(hosts)
+    return token
+
+
+def spawn_watcher(host, user, port, token):
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.realpath(__file__), "_watch",
+             host, user, str(port), token],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+        )
+    except OSError:
+        pass
+
+
+def sweep_if_stale(path, host, user, port):
+    """Clean up a session whose master already died without a watcher."""
+    entry = load_hosts().get(target_key(host, user, port))
+    if not entry or not entry.get("token"):
+        return
+    if not session_alive(path):
+        cleanup_session(host, user, port, entry.get("token"))
+
+
+def connect_command(path, args):
+    if session_alive(path):
+        print(f"连接已存在，直接复用：{args.user}@{args.host}:{args.port}")
+        return 0
+    key = target_key(args.host, args.user, args.port)
+    state = load_state()
+    failures = int(state.get(key, 0))
+
+    if not tcp_probe(args.host, args.port):
+        print(f"TCP_UNREACHABLE: {args.host}:{args.port} 端口不可达，未尝试密码", file=sys.stderr)
+        if failures:
+            print("此前已有密码失败记录，也可能是服务端临时封禁本机 IP，请先确认再重试",
+                  file=sys.stderr)
+        return EXIT_TCP
+
+    if failures >= MAX_ATTEMPTS + 1:
+        print(f"LOCKED: 已失败 {failures} 次，已用尽全部尝试。"
+              "请用户确认主机状态后再执行 reset 才能重新尝试", file=sys.stderr)
+        return EXIT_LOCKED
+    if failures >= MAX_ATTEMPTS and not args.new_password:
+        print(f"LOCKED: 已失败 {failures} 次。请向用户确认端口、密码与登录方式，"
+              "拿到新密码后用 --new-password 允许最后一次尝试", file=sys.stderr)
+        return EXIT_LOCKED
+
+    if args.replace_host_key:
+        forget_host_key(args.host, args.port)
+
+    known = load_hosts().get(key, {})
+    pinned = known.get("fingerprint") or ""
+    if pinned and not args.replace_host_key:
+        offered = probe_fingerprints(args.host, args.user, args.port)
+        if offered and pinned not in offered:
+            print("HOST_KEY_CHANGED: 该主机的指纹与上次记录不一致，已停止，未发送密码",
+                  file=sys.stderr)
+            print(f"  上次记录：{pinned}", file=sys.stderr)
+            for value in sorted(offered):
+                print(f"  本次提供：{value}", file=sys.stderr)
+            print("请向用户说明指纹变化的风险，确认需要重新接受后，"
+                  "再用 connect ... --replace-host-key 完成一次", file=sys.stderr)
+            return EXIT_HOST_KEY
+
+    preexisting = known_hosts_present(args.host, args.port)
+    password = read_password()
+    code, reason = attempt_master(path, args, password)
+    password = ""
+
+    if code == 0:
+        state.pop(key, None)
+        save_state(state)
+        token = remember_session(args.host, args.user, args.port, added_by_us=not preexisting)
+        spawn_watcher(args.host, args.user, args.port, token)
+        fingerprint = load_hosts().get(key, {}).get("fingerprint", "")
+        print(f"已连接：{args.user}@{args.host}:{args.port}（后续命令复用此连接，不再需要密码）")
+        if fingerprint:
+            print(f"已记录指纹：{fingerprint}；空闲 15 分钟后自动清理主机指纹与会话")
+        return 0
+
+    if code == EXIT_HOST_KEY:
+        print("HOST_KEY_CHANGED: 已记录的主机指纹发生变化，已停止。请向用户确认主机是否真的变更，"
+              "确认后才可用 --replace-host-key 重试", file=sys.stderr)
+        return code
+
+    if code in (EXIT_AUTH, EXIT_UNSUPPORTED):
+        state[key] = failures + 1
+        save_state(state)
+        used = state[key]
+        if code == EXIT_UNSUPPORTED:
+            print("AUTH_UNSUPPORTED: 未出现密码提示，可能不支持密码登录，或需要其他认证方式",
+                  file=sys.stderr)
+        else:
+            print(f"AUTH_FAILED: 密码错误（第 {used} 次）", file=sys.stderr)
+        if used == MAX_ATTEMPTS:
+            print("已达到 2 次上限。请向用户确认端口、密码或是否允许密码登录；"
+                  "若用户提供新密码，再用 --new-password 允许最后一次尝试", file=sys.stderr)
+        elif used > MAX_ATTEMPTS:
+            print("已用尽全部尝试，已停止。请用户确认主机状态后执行 reset 才能重新开始",
+                  file=sys.stderr)
+        return code
+
+    print("SSH_TIMEOUT: 认证未在时限内完成", file=sys.stderr)
+    return code
 
 
 def sanitized_output(data):
@@ -125,61 +553,77 @@ def check_command(check):
     return "journalctl --utc -u ssh.service -u sshd.service --since '2 hours ago' -n 60 --no-pager"
 
 
-def collect(path, check, host, user, port):
+def run_remote(path, host, user, port, command, label,
+               limit_bytes, limit_lines, limit_time):
     capture = bytearray()
     stopped = None
     timed_out = False
-    deadline = time.monotonic() + TIMEOUT
-    ssh_target = f"{user}@{host}"
-    with subprocess.Popen(mux_args(path) + ["-p", str(port), ssh_target, f"LC_ALL=C {check_command(check)}"],
+    deadline = time.monotonic() + limit_time
+    with subprocess.Popen(run_args(path, host, user, port) + [f"LC_ALL=C {command}"],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as process, selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
-                stopped = "达到 25 秒时限"
+                stopped = f"达到 {limit_time} 秒时限"
                 timed_out = True
                 break
-            chunk = os.read(process.stdout.fileno(), min(4096, MAX_BYTES + 1 - len(capture)))
+            chunk = os.read(process.stdout.fileno(), min(4096, limit_bytes + 1 - len(capture)))
             if not chunk:
                 break
             capture.extend(chunk)
-            if len(capture) > MAX_BYTES or capture.count(b"\n") > MAX_LINES:
+            if len(capture) > limit_bytes or capture.count(b"\n") > limit_lines:
                 stopped = "达到输出上限"
                 break
         if not stopped:
             try:
                 process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                stopped = "达到 25 秒时限"
+                stopped = f"达到 {limit_time} 秒时限"
                 timed_out = True
         if stopped:
             process.kill()
         status = process.wait()
 
-    bounded = bytes(capture[:MAX_BYTES])
+    bounded = bytes(capture[:limit_bytes])
     if stopped and not bounded.endswith(b"\n"):
         bounded = bounded[:bounded.rfind(b"\n") + 1]
-    print(f"[{check}] 远端诊断数据")
-    print("\n".join(sanitized_output(bounded).split("\n")[:MAX_LINES]).rstrip())
+    if label:
+        print(f"[{label}] 远端输出")
+    print("\n".join(sanitized_output(bounded).split("\n")[:limit_lines]).rstrip())
     if stopped:
         print(f"[{stopped}，仅保留已读取的完整行]", file=sys.stderr)
         return 124 if timed_out else 0
     return status
 
 
+def require_connection(path, args):
+    if not session_alive(path):
+        print("UNAVAILABLE: SSH 连接当前不可用，请先用 connect 建立连接", file=sys.stderr)
+        return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="action", required=True)
+    commands = parser.add_subparsers(
+        dest="action", required=True,
+        metavar="{connect,status,close,reset,check,exec}")
 
-    connect = commands.add_parser("open", help="交互认证并建立或复用 SSH 连接")
+    connect = commands.add_parser("connect", help="探测 TCP 后用 stdin 密码认证一次，并复用连接")
     connect.add_argument("host", type=host_arg)
     connect.add_argument("user", type=user_arg)
     connect.add_argument("port", type=port_arg, nargs="?", default=22)
+    connect.add_argument("--new-password", action="store_true",
+                         help="用户已确认并提供新密码后，允许最后一次尝试")
+    connect.add_argument("--replace-host-key", action="store_true",
+                         help="用户已确认指纹变化后，先移除该主机的旧指纹记录")
 
-    for name in ("status", "close"):
-        command = commands.add_parser(name)
+    for name, help_text in (("status", "查看连接是否可用"),
+                            ("close", "关闭连接"),
+                            ("reset", "清除该目标的失败次数记录")):
+        command = commands.add_parser(name, help=help_text)
         command.add_argument("host", type=host_arg)
         command.add_argument("user", type=user_arg)
         command.add_argument("port", type=port_arg, nargs="?", default=22)
@@ -190,27 +634,63 @@ def main():
     check.add_argument("kind", choices=CHECKS)
     check.add_argument("port", type=port_arg, nargs="?", default=22)
 
+    execute = commands.add_parser("exec", help="在已复用的连接上执行一条远端命令")
+    execute.add_argument("host", type=host_arg)
+    execute.add_argument("user", type=user_arg)
+    execute.add_argument("command")
+    execute.add_argument("port", type=port_arg, nargs="?", default=22)
+
+    watcher = commands.add_parser("_watch", help=argparse.SUPPRESS)
+    watcher.add_argument("host", type=host_arg)
+    watcher.add_argument("user", type=user_arg)
+    watcher.add_argument("port", type=port_arg)
+    watcher.add_argument("token")
+
     args = parser.parse_args()
-    path = socket_path(args.host, args.user, args.port)
     try:
-        if args.action == "open":
-            open_connection(path, args)
-        elif not control(path, "check"):
-            raise ValueError("SSH 连接当前不可用，请在普通终端重新执行 open")
-        elif args.action == "status":
+        if args.action == "_watch":
+            return watch_session(args.host, args.user, args.port, args.token)
+        path = socket_path(args.host, args.user, args.port)
+        sweep_if_stale(path, args.host, args.user, args.port)
+        if args.action == "connect":
+            return connect_command(path, args)
+        if args.action == "reset":
+            state = load_state()
+            state.pop(target_key(args.host, args.user, args.port), None)
+            save_state(state)
+            print(f"已清除失败记录：{args.user}@{args.host}:{args.port}")
+            return 0
+        if args.action == "status":
+            if not session_alive(path):
+                print("UNAVAILABLE: 连接不可用", file=sys.stderr)
+                return EXIT_UNAVAILABLE
+            fingerprint = load_hosts().get(target_key(args.host, args.user, args.port), {}).get("fingerprint")
             print(f"连接可用：{args.user}@{args.host}:{args.port}")
-        elif args.action == "close":
-            if not control(path, "exit"):
-                raise ValueError("关闭连接失败，请检查 SSH 状态")
+            if fingerprint:
+                print(f"记录指纹：{fingerprint}")
+            return 0
+        if args.action == "close":
+            if not session_alive(path):
+                cleanup_session(args.host, args.user, args.port)
+                print("UNAVAILABLE: 没有可关闭的连接", file=sys.stderr)
+                return EXIT_UNAVAILABLE
+            control(path, "exit")
             print(f"已关闭：{args.user}@{args.host}:{args.port}")
-        else:
-            return collect(path, args.kind, args.host, args.user, args.port)
+            cleanup_session(args.host, args.user, args.port)
+            return 0
+        if not require_connection(path, args):
+            return EXIT_UNAVAILABLE
+        if args.action == "check":
+            return run_remote(path, args.host, args.user, args.port,
+                              check_command(args.kind), args.kind,
+                              MAX_BYTES, MAX_LINES, TIMEOUT)
+        return run_remote(path, args.host, args.user, args.port,
+                          args.command, "exec", EXEC_BYTES, EXEC_LINES, EXEC_TIMEOUT)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f"opencode-ssh: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
-    return 0
 
 
 if __name__ == "__main__":
