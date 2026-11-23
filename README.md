@@ -1,6 +1,63 @@
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 # OpenCode SSH
 
-Reusable OpenCode skill and local command for SSH connection reuse and bounded, read-only Linux diagnostics. The client uses Python 3.9+ and the system OpenSSH client; it has no third-party package dependencies and installs nothing on remote hosts.
+An OpenCode skill plus a local command for reusing authenticated SSH connections and running bounded, read-only Linux diagnostics. The client needs Python 3.9+ and the system OpenSSH client; it has no third-party package dependencies and installs nothing on remote hosts.
+
+## Install In One Command
+
+Pick either form. Both install to `~/.local/bin/opencode-ssh` and `~/.config/opencode/skills/opencode-ssh/`, and both are safe to re-run.
+
+With git:
+
+```sh
+git clone https://github.com/Lee-Bluce/opencode-ssh.git && sh opencode-ssh/install.sh
+```
+
+Without git (downloads the release tarball from GitHub):
+
+```sh
+tmp=$(mktemp -d) && curl -fsSL https://codeload.github.com/Lee-Bluce/opencode-ssh/tar.gz/refs/heads/main | tar -xz -C "$tmp" && sh "$tmp/opencode-ssh-main/install.sh" && rm -rf "$tmp"
+```
+
+Verify:
+
+```sh
+~/.local/bin/opencode-ssh --help
+```
+
+If `~/.local/bin` is not on `PATH`, either add it or call the command by its full path.
+
+## AI-Assisted Install
+
+Paste the block below into a coding agent. It is intentionally self-contained so the agent does not need this page for context.
+
+```text
+Install the OpenCode SSH skill on this machine from the public GitHub repository
+https://github.com/Lee-Bluce/opencode-ssh.
+
+Steps:
+1. Confirm the machine runs macOS or Linux, and that a POSIX shell, the OpenSSH
+   client (ssh), Python 3.9 or newer, and coreutils false are available.
+2. Clone the repository to a temporary directory, or download
+   https://codeload.github.com/Lee-Bluce/opencode-ssh/tar.gz/refs/heads/main
+   and extract it if git is unavailable.
+3. Run `sh install.sh` from the extracted opencode-ssh directory as the current
+   user. Do not use sudo.
+4. Verify with `~/.local/bin/opencode-ssh --help` and report the exit code.
+5. Report the installed CLI path and the installed skill path
+   (~/.local/bin/opencode-ssh and
+   ${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/opencode-ssh/SKILL.md).
+6. Remove the temporary directory afterwards.
+
+Constraints:
+- If ssh, Python 3.9+, or false is missing, report exactly what is missing and
+  ask before installing any system package.
+- Do not modify my SSH configuration, known_hosts, shell profiles, or any other
+  local skill.
+- Do not change the repository, commit anything, or push to GitHub.
+- Do not authenticate to any remote host and do not store credentials.
+```
 
 ## Files
 
@@ -9,30 +66,6 @@ Reusable OpenCode skill and local command for SSH connection reuse and bounded, 
 | `SKILL.md` | Skill definition loaded by OpenCode |
 | `opencode-ssh` | Local CLI that manages the multiplexed connection and runs the checks |
 | `install.sh` | Installs the CLI to `~/.local/bin` and the skill to the OpenCode config directory |
-
-## Install On macOS or Linux
-
-Run as the current user; no sudo is needed for the client installation. From a checkout of this repository:
-
-```sh
-sh install.sh
-```
-
-OpenCode installation prompt:
-
-```text
-Install the OpenCode SSH skill on this machine from the local checkout by running: sh install.sh
-Then run ~/.local/bin/opencode-ssh --help to verify it. If OpenSSH, Python 3.9+, or curl is missing, report the missing dependency and ask before installing it. Do not modify my SSH config or known_hosts.
-```
-
-Requirements: macOS or Linux, a POSIX `sh`, OpenSSH client, Python 3.9+, and the `false` command from coreutils (present by default on both platforms). Ubuntu/Debian dependencies can be installed with `sudo apt-get install -y openssh-client python3`; RHEL/Fedora with `sudo dnf install -y openssh-clients python3`.
-
-The installer runs under `/bin/sh` on Debian and Ubuntu, where that shell is `dash`. It locates `ssh` and `false` as external executables on `PATH` instead of relying on `command -v`, which reports shell builtins such as `false` by name and is not a usable file path.
-
-The installer writes two locations and nothing else:
-
-- `~/.local/bin/opencode-ssh`
-- `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/opencode-ssh/SKILL.md`
 
 ## Connect And Reuse
 
@@ -49,7 +82,7 @@ Then ask OpenCode, for example:
 Use the existing SSH connection to 203.0.113.10 as ops on port 2222. Check the previous boot's kernel log and summarize relevant evidence.
 ```
 
-The client keys connections by host, user, and port. Different hosts can remain connected concurrently. Connections persist for up to 15 idle minutes and close automatically. Re-authenticate after disconnects or when using another workstation.
+The client keys connections by host, user, and port. Different hosts can stay connected concurrently. Connections persist for up to 15 idle minutes and close automatically. Re-authenticate after disconnects or when using another workstation.
 
 ```sh
 ~/.local/bin/opencode-ssh check 203.0.113.10 ops previous 2222
@@ -69,6 +102,19 @@ The SSH control socket has a path-length limit. If the tool reports that the hom
 | `auth` | Recent SSH service journal entries |
 
 Journal checks require Linux systemd and sufficient remote log permissions. Each check is capped at 12 KiB, 80 lines, and 25 seconds. Common password, token, and authorization-header fields are redacted before output, but redaction is not exhaustive. Use a least-privilege read-only account and review sensitive output before sharing it.
+
+## Requirements And Compatibility
+
+macOS or Linux, a POSIX `sh`, OpenSSH client, Python 3.9+, and the `false` command from coreutils (present by default on both platforms).
+
+```sh
+# Debian / Ubuntu
+sudo apt-get install -y openssh-client python3
+# RHEL / Fedora
+sudo dnf install -y openssh-clients python3
+```
+
+The installer runs under `/bin/sh`, which is `dash` on Debian and Ubuntu. It locates `ssh` and `false` as external executables on `PATH` instead of relying on `command -v`, because `command -v` reports shell builtins such as `false` by name, which is not a usable file path.
 
 ## Security Model
 
