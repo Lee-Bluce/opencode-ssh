@@ -2,7 +2,7 @@
 
 # OpenCode SSH
 
-An OpenCode skill plus a local command that authenticates once with a password through the system OpenSSH client, keeps a multiplexed master connection, and reuses it for every later command. No `sshpass`, no `expect`, no third-party packages, nothing installed on remote hosts.
+An OpenCode skill plus a local command that authenticates once with a password or SSH key through the system OpenSSH client, then reuses the connection for every later command. No `sshpass`, no `expect`, no third-party packages, nothing installed on remote hosts.
 
 The password is used **once per connection**, not once per command.
 
@@ -71,7 +71,16 @@ your-password
 PW
 ```
 
-Everything after that reuses the same master connection without any password:
+For hosts that use SSH keys, choose one of these options instead:
+
+```sh
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --identity "$HOME/.ssh/my_key"
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --agent
+```
+
+`--identity` (`-i`) selects a local key. For an encrypted key, unlock it locally with `ssh-add /path/to/key` and use `--agent`; the OpenCode process must have access to the agent via `SSH_AUTH_SOCK`. Key authentication is non-interactive, does not read stdin or fall back to passwords, and does not use the password attempt counter. `KEY_AUTH_FAILED` (exit `14`) means to check the key, agent, or server authorization before retrying.
+
+After either login method, the same commands reuse the existing connection:
 
 ```sh
 ~/.local/bin/opencode-ssh status 203.0.113.10 ops 2222
@@ -86,9 +95,9 @@ Calling `connect` while a connection is alive returns immediately and does not r
 
 ## TCP Preflight And Attempt Limits
 
-`connect` always probes the TCP port first. If the port is unreachable it stops before any password is sent (exit `10`), so a wrong port never burns an authentication attempt.
+`connect` probes the TCP port before authenticating a new connection. An unreachable port returns exit `10` without using an authentication attempt.
 
-Attempts are counted locally per host, user, and port in `~/.cache/opencode-ssh/attempts.json`:
+Password attempts are counted locally per host, user, and port in `~/.cache/opencode-ssh/attempts.json`:
 
 | Situation | Behaviour |
 | --- | --- |
@@ -148,7 +157,7 @@ Skill auto-loading is best-effort, so pair it with a persistent rule. Add this t
 `~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
 Never use sshpass. Before any ssh, scp, or sftp command, load the opencode-ssh skill.
 Run `status` first; only when it reports UNAVAILABLE run `connect HOST USER [PORT]`
-with the user's password on stdin, once.
+using the user's chosen method: password on stdin, --identity PATH, or --agent.
 Never retry a rejected password more than the CLI allows.
 ```
 

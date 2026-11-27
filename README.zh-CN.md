@@ -2,7 +2,7 @@
 
 # OpenCode SSH
 
-一个 OpenCode skill 加一个本地命令：用系统 OpenSSH 客户端以密码认证一次，保留一条多路复用的主连接，之后的每条命令都复用它。不用 `sshpass`、不用 `expect`、无第三方依赖、不在远端安装任何东西。
+一个 OpenCode skill 加一个本地命令：用系统 OpenSSH 客户端以密码或 SSH 密钥认证一次，之后的命令都复用同一条连接。不用 `sshpass`、不用 `expect`、无第三方依赖、不在远端安装任何东西。
 
 密码是**每个连接用一次**，不是每条命令用一次。
 
@@ -71,7 +71,16 @@ Constraints:
 PW
 ```
 
-之后的命令全部复用这条主连接，不再需要密码：
+遇到需要密钥登录的主机时，任选一种方式：
+
+```sh
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --identity "$HOME/.ssh/my_key"
+~/.local/bin/opencode-ssh connect 203.0.113.10 ops 2222 --agent
+```
+
+`--identity`（`-i`）指定本地密钥。加密私钥可先在本地运行 `ssh-add /path/to/key` 解锁，再用 `--agent`；OpenCode 进程需通过 `SSH_AUTH_SOCK` 访问该代理。密钥登录不会读标准输入、回退到密码或消耗密码重试次数。遇到 `KEY_AUTH_FAILED`（退出码 `14`），请先检查密钥、代理或服务端的公钥授权。
+
+两种认证方式建立的连接都可以用相同的命令复用：
 
 ```sh
 ~/.local/bin/opencode-ssh status 203.0.113.10 ops 2222
@@ -86,7 +95,7 @@ PW
 
 ## TCP 预检与尝试上限
 
-`connect` 总是先探测 TCP 端口；端口不通时在发送密码前就停止（退出码 `10`），所以端口填错不会浪费认证次数。
+建立新连接时，`connect` 先探测 TCP 端口；端口不通时返回退出码 `10`，不消耗认证次数。
 
 尝试次数按主机、用户、端口记录在 `~/.cache/opencode-ssh/attempts.json`：
 
@@ -148,7 +157,7 @@ skill 的自动加载是概率性的，建议再配一条常驻规则。把下�
 `~/.local/bin/opencode-ssh` is the default way to reach remote hosts.
 Never use sshpass. Before any ssh, scp, or sftp command, load the opencode-ssh skill.
 Run `status` first; only when it reports UNAVAILABLE run `connect HOST USER [PORT]`
-with the user's password on stdin, once.
+using the user's chosen method: password on stdin, --identity PATH, or --agent.
 Never retry a rejected password more than the CLI allows.
 ```
 

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Reuse a password-authenticated OpenSSH connection without sshpass.
+"""Authenticate once with system OpenSSH and reuse the connection.
 
-One `connect` call uses the password exactly once and leaves a multiplexed
-master connection behind. Every later command reuses that connection and
-never asks for the password again.
+`connect` uses a password on stdin by default, or a key with --identity or
+--agent. Later commands reuse the multiplexed connection without prompting.
 """
 
 import argparse
@@ -230,8 +229,41 @@ def feed_password(fifo, password, stop):
         os.close(fd)
 
 
+def start_master(path, args, auth_options, env):
+    command = ssh_base(path) + [
+        "-MfN", "-o", "ControlPersist=15m", "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
+    ] + auth_options + ["-p", str(args.port), "-l", args.user, "--", args.host]
+    process = subprocess.run(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, env=env, timeout=45,
+    )
+    if process.returncode == 0 and control(path, "check"):
+        return 0
+    output = process.stdout.decode("utf-8", errors="replace")
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in output or "Host key verification failed" in output:
+        return EXIT_HOST_KEY
+    return EXIT_AUTH
+
+
+def key_auth_options(args):
+    options = ["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey",
+               "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no"]
+    if args.identity is not None:
+        identity = Path(args.identity).expanduser().absolute()
+        if not identity.is_file() or not os.access(identity, os.R_OK):
+            raise ValueError("--identity 需要可读取的本地私钥文件")
+        # Use IdentityFile so OpenSSH expands escaped percent signs before opening the path.
+        escaped = str(identity).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+        return options + ["-o", "IdentitiesOnly=yes", "-o", f'IdentityFile="{escaped}"']
+    agent_socket = os.environ.get("SSH_AUTH_SOCK")
+    if not agent_socket or not Path(agent_socket).is_socket():
+        raise ValueError("--agent 需要可用的 SSH_AUTH_SOCK；请在本地启用 ssh-agent 并加载密钥")
+    return options + ["-o", "IdentityFile=none"]
+
+
 def attempt_master(path, args, password):
-    """Try one password authentication. Returns (exit code, reason)."""
+    """Try one password authentication."""
     work = Path(tempfile.mkdtemp(prefix="opencode-ssh-"))
     work.chmod(0o700)
     fifo = work / "password"
@@ -251,29 +283,14 @@ def attempt_master(path, args, password):
     feeder = threading.Thread(target=feed_password, args=(fifo, password, stop), daemon=True)
     feeder.start()
 
-    command = ssh_base(path) + [
-        "-MfN", "-o", "ControlPersist=15m", "-o", "ConnectTimeout=10",
-        "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3",
-        "-o", "PreferredAuthentications=password,keyboard-interactive",
-        "-o", "NumberOfPasswordPrompts=1",
-        "-p", str(args.port), "-l", args.user, "--", args.host,
-    ]
     try:
-        process = subprocess.run(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, env=env, timeout=45,
-        )
-        output = process.stdout.decode("utf-8", errors="replace")
-        prompted = counter.exists()
-        if process.returncode == 0 and control(path, "check"):
-            return 0, ""
-        if "REMOTE HOST IDENTIFICATION HAS CHANGED" in output or "Host key verification failed" in output:
-            return EXIT_HOST_KEY, output
-        if not prompted:
-            return EXIT_UNSUPPORTED, output
-        return EXIT_AUTH, output
-    except subprocess.TimeoutExpired:
-        return EXIT_TIMEOUT, "认证超时"
+        code = start_master(path, args, [
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "NumberOfPasswordPrompts=1",
+        ], env)
+        if code == EXIT_AUTH and not counter.exists():
+            return EXIT_UNSUPPORTED
+        return code
     finally:
         stop.set()
         feeder.join(timeout=1)
@@ -337,6 +354,7 @@ def probe_fingerprints(host, user, port):
     try:
         subprocess.run(
             [SSH, "-F", "/dev/null", "-o", "BatchMode=yes",
+             "-o", "PreferredAuthentications=none",
              "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
              "-p", str(port), "-l", user, "--", host, "true"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -383,9 +401,6 @@ def cleanup_session(host, user, port, token=None):
     hosts[key] = {field: entry[field] for field in ("host", "user", "port", "fingerprint")
                   if field in entry}
     save_hosts(hosts)
-    attempts = load_state()
-    attempts.pop(key, None)
-    save_state(attempts)
     directory = Path.home() / ".ssh" / "opencode-ssh"
     socket = directory / key
     if socket.exists():
@@ -456,11 +471,12 @@ def connect_command(path, args):
         print(f"连接已存在，直接复用：{args.user}@{args.host}:{args.port}")
         return 0
     key = target_key(args.host, args.user, args.port)
-    state = load_state()
+    use_key = args.identity is not None or args.agent
+    state = {} if use_key else load_state()
     failures = int(state.get(key, 0))
 
     if not tcp_probe(args.host, args.port):
-        print(f"TCP_UNREACHABLE: {args.host}:{args.port} 端口不可达，未尝试密码", file=sys.stderr)
+        print(f"TCP_UNREACHABLE: {args.host}:{args.port} 端口不可达，未尝试认证", file=sys.stderr)
         if failures:
             print("此前已有密码失败记录，也可能是服务端临时封禁本机 IP，请先确认再重试",
                   file=sys.stderr)
@@ -475,7 +491,9 @@ def connect_command(path, args):
               "拿到新密码后用 --new-password 允许最后一次尝试", file=sys.stderr)
         return EXIT_LOCKED
 
-    if args.replace_host_key:
+    key_options = key_auth_options(args) if use_key else None
+
+    if args.replace_host_key and known_hosts_present(args.host, args.port):
         forget_host_key(args.host, args.port)
 
     known = load_hosts().get(key, {})
@@ -483,7 +501,7 @@ def connect_command(path, args):
     if pinned and not args.replace_host_key:
         offered = probe_fingerprints(args.host, args.user, args.port)
         if offered and pinned not in offered:
-            print("HOST_KEY_CHANGED: 该主机的指纹与上次记录不一致，已停止，未发送密码",
+            print("HOST_KEY_CHANGED: 该主机的指纹与上次记录不一致，已在认证前停止",
                   file=sys.stderr)
             print(f"  上次记录：{pinned}", file=sys.stderr)
             for value in sorted(offered):
@@ -493,17 +511,23 @@ def connect_command(path, args):
             return EXIT_HOST_KEY
 
     preexisting = known_hosts_present(args.host, args.port)
-    password = read_password()
-    code, reason = attempt_master(path, args, password)
-    password = ""
+    try:
+        if use_key:
+            env = dict(os.environ, SSH_ASKPASS_REQUIRE="never")
+            code = start_master(path, args, key_options, env)
+        else:
+            code = attempt_master(path, args, read_password())
+    except subprocess.TimeoutExpired:
+        code = EXIT_TIMEOUT
 
     if code == 0:
-        state.pop(key, None)
-        save_state(state)
+        if not use_key:
+            state.pop(key, None)
+            save_state(state)
         token = remember_session(args.host, args.user, args.port, added_by_us=not preexisting)
         spawn_watcher(args.host, args.user, args.port, token)
         fingerprint = load_hosts().get(key, {}).get("fingerprint", "")
-        print(f"已连接：{args.user}@{args.host}:{args.port}（后续命令复用此连接，不再需要密码）")
+        print(f"已连接：{args.user}@{args.host}:{args.port}（后续命令复用此连接，无需再次认证）")
         if fingerprint:
             print(f"已记录指纹：{fingerprint}；空闲 15 分钟后自动清理主机指纹与会话")
         return 0
@@ -511,6 +535,12 @@ def connect_command(path, args):
     if code == EXIT_HOST_KEY:
         print("HOST_KEY_CHANGED: 已记录的主机指纹发生变化，已停止。请向用户确认主机是否真的变更，"
               "确认后才可用 --replace-host-key 重试", file=sys.stderr)
+        return code
+
+    if use_key and code == EXIT_AUTH:
+        print("KEY_AUTH_FAILED: 公钥登录未成功；请检查远端是否授权该公钥，"
+              "以及本地私钥是否可用。加密私钥请先在本地用 ssh-add 解锁加载。",
+              file=sys.stderr)
         return code
 
     if code in (EXIT_AUTH, EXIT_UNSUPPORTED):
@@ -611,12 +641,15 @@ def main():
         dest="action", required=True,
         metavar="{connect,status,close,reset,check,exec}")
 
-    connect = commands.add_parser("connect", help="探测 TCP 后用 stdin 密码认证一次，并复用连接")
+    connect = commands.add_parser("connect", help="探测 TCP 后用密码或密钥认证，并复用连接")
     connect.add_argument("host", type=host_arg)
     connect.add_argument("user", type=user_arg)
     connect.add_argument("port", type=port_arg, nargs="?", default=22)
-    connect.add_argument("--new-password", action="store_true",
-                         help="用户已确认并提供新密码后，允许最后一次尝试")
+    auth = connect.add_mutually_exclusive_group()
+    auth.add_argument("-i", "--identity", metavar="PATH", help="用指定的本地私钥登录")
+    auth.add_argument("--agent", action="store_true", help="用本地 ssh-agent 中的密钥登录")
+    auth.add_argument("--new-password", action="store_true",
+                      help="用户已确认并提供新密码后，允许最后一次尝试")
     connect.add_argument("--replace-host-key", action="store_true",
                          help="用户已确认指纹变化后，先移除该主机的旧指纹记录")
 
