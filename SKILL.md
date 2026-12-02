@@ -3,27 +3,49 @@ name: OpenCode SSH
 description: Password or key-based SSH with system OpenSSH; authenticate once and reuse the connection.
 ---
 
-Use this skill for every SSH request. Never use `sshpass`, `expect`, or a hand-written password prompt. The local CLI drives the system OpenSSH client and reuses a multiplexed master connection.
+Use this skill for every SSH request. Never use `sshpass`, `expect`, or a hand-written password prompt. The local CLI drives the system OpenSSH client and reuses one authenticated connection (OpenSSH multiplexing on macOS/Linux; a detached session helper on Windows, where `ControlMaster` is unavailable).
 
 Use the exact host, username, and port the user supplied. Accept a password only from the user's message; never invent or reuse one from memory.
 
+## CLI path by platform
+
+The commands below use `$CLI` as shorthand. Set it once for the current platform:
+
+```sh
+# macOS / Linux
+CLI="$HOME/.local/bin/opencode-ssh"
+```
+
+```powershell
+# Windows (PowerShell) — use the full launcher path, or add it to PATH yourself
+$CLI = "$env:LOCALAPPDATA\Programs\opencode-ssh\opencode-ssh.cmd"
+```
+
+Status, connect, exec, check, close, reset, and all exit codes are identical on both platforms. On Windows, pipe the password on stdin (e.g. `"USER_PASSWORD" | & $CLI connect HOST USER PORT`); `--identity` and `--agent` work the same way.
+
 ## Order of operations
 
-1. `"$HOME/.local/bin/opencode-ssh" status HOST USER [PORT]`
+1. `$CLI status HOST USER [PORT]`
    Exit `0` means the connection is alive: skip `connect` and never send the password again.
 2. Only if status prints `UNAVAILABLE` (exit `20`), run `connect` with the user's chosen authentication method. Password login is the default; it reads the password from stdin:
 
 ```sh
-"$HOME/.local/bin/opencode-ssh" connect HOST USER PORT <<'OPENCODE_SSH_PASSWORD'
+$CLI connect HOST USER PORT <<'OPENCODE_SSH_PASSWORD'
 USER_PASSWORD
 OPENCODE_SSH_PASSWORD
+```
+
+   On Windows, provide the same password on stdin without a heredoc, e.g.:
+
+```powershell
+"USER_PASSWORD" | & $CLI connect HOST USER PORT
 ```
 
    For key login, use the user's local key path or their already-loaded `ssh-agent`:
 
 ```sh
-"$HOME/.local/bin/opencode-ssh" connect HOST USER PORT --identity "$HOME/.ssh/my_key"
-"$HOME/.local/bin/opencode-ssh" connect HOST USER PORT --agent
+$CLI connect HOST USER PORT --identity "$HOME/.ssh/my_key"
+$CLI connect HOST USER PORT --agent
 ```
 
    Use only one key option. Never ask for private key contents or a passphrase. For an encrypted key, the user can run `ssh-add /path/to/key` locally before you connect. Key login is non-interactive, never falls back to a password, and does not count toward password attempts. On `KEY_AUTH_FAILED` (exit `14`), report it and ask the user to confirm the key or agent before retrying.
@@ -56,7 +78,7 @@ If `connect` reports a changed fingerprint (exit `11`), explain that this can me
 ## Commands
 
 ```sh
-CLI=~/.local/bin/opencode-ssh
+# $CLI is set per platform in "CLI path by platform" above
 $CLI status HOST USER [PORT]
 $CLI exec   HOST USER 'COMMAND' [PORT]
 $CLI check  HOST USER CHECK [PORT]
